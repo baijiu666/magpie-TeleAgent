@@ -27,6 +27,20 @@ function which(name, platform = process.platform) {
   }
 }
 
+export function killBrowserTree(child, { platform = process.platform, run = execFileSync } = {}) {
+  const pid = Number(child?.pid)
+  if (platform === "win32" && Number.isInteger(pid) && pid > 0) {
+    try {
+      run("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        timeout: 5000,
+        stdio: "ignore",
+        windowsHide: true,
+      })
+    } catch {}
+  }
+  try { child.kill("SIGTERM") } catch {}
+}
+
 /** 找 Chromium 内核浏览器；MAGPIE_TELEAGENT_BROWSER 可显式指定 exe */
 export function findBrowser({
   env = process.env,
@@ -255,7 +269,7 @@ export async function chromiumLogin({ browser = findBrowser(), url, timeoutMs = 
     throw new Error("等待浏览器登录超时（5 分钟）")
   } finally {
     signal?.removeEventListener("abort", onAbort)
-    try { child.kill("SIGTERM") } catch {}
+    killBrowserTree(child)
     // 临时 profile 常被浏览器占用，重试几次再放弃
     const cleanup = (attempt = 0) => {
       try {

@@ -44,12 +44,24 @@ import { chromiumLogin, findBrowser } from "./src/browser.mjs"
 
 const USAGE_TTL = 60_000
 const CATALOG_TTL = 10 * 60_000
+const LOCAL_PROBE_TTL = 5 * 60_000
 
 /** 手机号打码（服务端没给昵称时用） */
 function maskPhone(phone) {
   const text = String(phone ?? "").trim()
   if (!text || text.replace(/\D/gu, "").length < 7) return ""
   return `${text.slice(0, 3)}****${text.slice(-4)}`
+}
+
+let localProbe = { at: 0, token: "" }
+
+function desktopToken() {
+  const now = Date.now()
+  if (localProbe.at && now - localProbe.at < LOCAL_PROBE_TTL) return localProbe.token
+  let token = ""
+  try { token = importLocalToken() } catch {}
+  localProbe = { at: now, token }
+  return token
 }
 
 /** token → magpie 登录态（会先打一次 user_info 验证）；来源只有浏览器 CDP / 本机桌面端 */
@@ -111,6 +123,7 @@ export const TeleAgentPlugin = async (_ctx = {}, options = {}) => {
 
   // 续期提前量按 token 实际寿命算（不是固定值）：一半寿命，最少 1 分钟、最多 24 小时
   let lastTtlMs = DEFAULT_TTL_MS
+  const refreshLeadMs = () => Math.min(Math.max(Math.floor(lastTtlMs / 2), 60_000), 24 * 3600_000)
   const syncTtl = (auth) => {
     const fromMeta = Number(auth?.metadata?.ttlMs)
     if (Number.isFinite(fromMeta) && fromMeta > 0) { lastTtlMs = fromMeta; return }
@@ -139,7 +152,7 @@ export const TeleAgentPlugin = async (_ctx = {}, options = {}) => {
       },
       // 续期提前量 = min(TOKEN 寿命 / 2, 24h)，最少 1 分钟；随登录/续期返回的 TTL 更新
       get refreshLead() {
-        return Math.min(Math.max(Math.floor(lastTtlMs / 2), 60_000), 24 * 3600_000)
+        return refreshLeadMs()
       },
 
       // ═══ ② 登录 ═════════════════════════════════════════════════════
@@ -192,11 +205,6 @@ export const TeleAgentPlugin = async (_ctx = {}, options = {}) => {
           type: "oauth",
           label: "从本机 TeleAgent 客户端导入",
           async authorize() {
-            // 读取与校验放 callback，authorize 立刻返回；importLocalToken 是同步的
-            // （Windows 会起 PowerShell），不能在这里直接调用。
-            const probe = Promise.resolve()
-              .then(() => importLocalToken())
-              .then((token) => completeLogin(token, fetchImpl))
             return {
               url: "",
               opened: true,
@@ -204,7 +212,7 @@ export const TeleAgentPlugin = async (_ctx = {}, options = {}) => {
               instructions: "正在读取本机 TeleAgent 登录态…",
               async callback() {
                 try {
-                  return await probe
+                  return await completeLogin(importLocalToken(), fetchImpl)
                 } catch (error) {
                   return { type: "failed", error: String(error?.message ?? error) }
                 }
@@ -222,27 +230,32 @@ export const TeleAgentPlugin = async (_ctx = {}, options = {}) => {
         const identity = identityOfAuth(auth)
         const currentKey = accountKey(auth.access)
         const currentIat = jwtPayload(auth.access)?.iat ?? 0
-
-        // 先看本机桌面端的登录态：同账号才用它的真实设备头
-        let localToken = ""
-        try { localToken = importLocalToken() } catch {}
-        const localIsSameAccount = !!localToken && accountKey(localToken) === currentKey
+        const currentExpires = tokenExpiresAt(auth.access)
+        const nearExpiry = !currentExpires || currentExpires - Date.now() <= refreshLeadMs()
         let renewalIdentity = identity
-        if (localIsSameAccount) {
-          try { renewalIdentity = readDesktopDeviceMeta() ?? identity } catch {}
+
+        const adoptDesktop = async (token) => {
+          if (!token || token === auth.access) return undefined
+          if (accountKey(token) !== currentKey) return undefined
+          if ((jwtPayload(token)?.iat ?? 0) <= currentIat) return undefined
+          try {
+            await fetchUserInfo(token, renewalIdentity, { fetchImpl })
+            const expires = tokenExpiresAt(token) ?? 0
+            if (expires > Date.now()) lastTtlMs = expires - Date.now()
+            return { access: token, expires }
+          } catch {
+            return undefined
+          }
         }
 
         // 1) 桌面端已经续期并写盘：采纳更新的同账号 token（不轮转）
-        if (localIsSameAccount && localToken !== auth.access) {
-          const localIat = jwtPayload(localToken)?.iat ?? 0
-          if (localIat > currentIat) {
-            try {
-              await fetchUserInfo(localToken, renewalIdentity, { fetchImpl })
-              const expires = tokenExpiresAt(localToken) ?? 0
-              if (expires > Date.now()) lastTtlMs = expires - Date.now()
-              return { access: localToken, expires }
-            } catch {}
+        if (nearExpiry) {
+          const localToken = desktopToken()
+          if (localToken && accountKey(localToken) === currentKey) {
+            try { renewalIdentity = readDesktopDeviceMeta() ?? identity } catch {}
           }
+          const adopted = await adoptDesktop(localToken)
+          if (adopted) return adopted
         }
 
         // 2) 官方续期端点
@@ -252,7 +265,9 @@ export const TeleAgentPlugin = async (_ctx = {}, options = {}) => {
           return { access: renewed.access, expires: renewed.expires }
         } catch (error) {
           if (error instanceof ApiError && (error.status === 404 || error.status === 405)) {
-            // 旧服务端没有续期端点：退回探测有效性
+            // 旧服务端没有续期端点：先看桌面端，再退回探测有效性
+            const adopted = await adoptDesktop(desktopToken())
+            if (adopted) return adopted
             try {
               await fetchUserInfo(auth.access, renewalIdentity, { fetchImpl })
               return undefined
@@ -264,6 +279,8 @@ export const TeleAgentPlugin = async (_ctx = {}, options = {}) => {
             }
           }
           if (error instanceof ApiError && error.status === 401) {
+            const adopted = await adoptDesktop(desktopToken())
+            if (adopted) return adopted
             throw Object.assign(new Error("TeleAgent 登录已失效，请重新登录"), { signIn: "expired" })
           }
           // 网络 / 5xx / 403：保持旧 token，宿主会重试
@@ -363,7 +380,7 @@ export const TeleAgentPlugin = async (_ctx = {}, options = {}) => {
           if (totalQuota > 0) {
             windows.push({
               name: "积分",
-              used: Math.max(0, (usedQuota / totalQuota) * 100),
+              used: Math.min(100, Math.max(0, (usedQuota / totalQuota) * 100)),
               amount: usedQuota,
               limit: totalQuota,
               unit: "积分",
