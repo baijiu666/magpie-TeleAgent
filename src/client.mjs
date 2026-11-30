@@ -204,7 +204,7 @@ export async function refreshAccessToken(token, identity, { fetchImpl = fetch, t
 }
 
 /** 对话 POST（签名 + 消息/会话 id） */
-export function postChat({ url, token, identity, body, stream, signal, fetchImpl = fetch }) {
+export function postChat({ url, token, identity, body, stream, signal, fetchImpl = fetch, messageId, sessionId, nonce, nowMs }) {
   const target = new URL(url)
   const headers = {
     ...signedHeaders({
@@ -214,12 +214,14 @@ export function postChat({ url, token, identity, body, stream, signal, fetchImpl
       method: "POST",
       pathWithQuery: `${target.pathname}${target.search}`,
       body,
+      nowMs,
+      nonce,
     }),
     "Content-Type": "application/json",
     Accept: stream ? "text/event-stream" : "application/json",
     "User-Agent": CLIENT_UA,
-    "x-message-id": `msg_${randomUUID().replace(/-/gu, "")}`,
-    "x-session-id": `ses_${randomUUID().replace(/-/gu, "")}`,
+    "x-message-id": messageId ?? `msg_${randomUUID().replace(/-/gu, "")}`,
+    "x-session-id": sessionId ?? `ses_${randomUUID().replace(/-/gu, "")}`,
   }
   return fetchImpl(target.toString(), { method: "POST", headers, body, signal })
 }

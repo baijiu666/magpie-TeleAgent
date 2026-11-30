@@ -1,5 +1,7 @@
 // 对话通道：清洗请求体、透传响应、把上游错误整理成 OpenAI 形状。
 
+import { randomUUID } from "node:crypto"
+
 import { CHAT_TIMEOUT, MAX_OUTPUT, fallbackModels } from "./provider.mjs"
 import { ApiError, CODES, asApiError, errorResponse } from "./errors.mjs"
 import { postChat } from "./client.mjs"
@@ -149,7 +151,13 @@ export async function toClientResponse(response) {
 
 /** 整轮对话：非流式空响应重试一次；流式直接透传 */
 export async function relayChat({ url, token, identity, body, stream, signal, fetchImpl = fetch }) {
-  const send = () => postChat({ url, token, identity, body, stream, signal, fetchImpl })
+  const ids = {
+    messageId: `msg_${randomUUID().replace(/-/gu, "")}`,
+    sessionId: `ses_${randomUUID().replace(/-/gu, "")}`,
+    nonce: randomUUID(),
+    nowMs: Date.now(),
+  }
+  const send = () => postChat({ url, token, identity, body, stream, signal, fetchImpl, ...ids })
 
   const response = await send()
   if (stream || !response.ok) return toClientResponse(response)
